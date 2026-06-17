@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>雷达障碍物融合实时展示</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/socket.io-client@4.6.1/dist/socket.io.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.3/dist/leaflet.css" />
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.3/dist/leaflet.js"></script>
+
+  <style>
+    html, body {
+      margin: 0; padding: 0; height: 100%; font-family: 'Segoe UI', Arial, sans-serif;
+      background: #f0f2f5;
+    }
+    #map {
+      height: 100vh;
+      width: 100%;
+    }
+    /* 数据面板：显示原始 JSON 供调试 */
+    #dataPanel {
+      position: fixed;
+      top: 60px; right: 10px;
+      width: 320px;
+      max-height: 60vh;
+      background: rgba(255, 255, 255, 0.95);
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 15px;
+      overflow-y: auto;
+      font-size: 11px;
+      display: none; /* 默认隐藏 */
+      z-index: 1000;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+      white-space: pre-wrap;
+      color: #333;
+    }
+    /* 顶部控制按钮 */
+    #toggleBtn {
+      position: fixed;
+      top: 15px; right: 15px;
+      z-index: 1100;
+      padding: 8px 16px;
+      background: #007bff;
+      color: white;
+      border: none;
+      border-radius: 20px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: bold;
+      transition: background 0.3s;
+    }
+    #toggleBtn:hover { background: #0056b3; }
+
+    /* 时间显示看板 */
+    #timeDisplay {
+      position: fixed;
+      top: 15px; left: 15px;
+      background: rgba(0, 0, 0, 0.7);
+      color: #00ff00; /* 类似雷达站的绿色 */
+      padding: 8px 15px;
+      border-radius: 5px;
+      font-size: 14px;
+      z-index: 1100;
+      font-family: 'Courier New', monospace;
+      border: 1px solid #444;
+      pointer-events: none;
+    }
+
+    /* 障碍物标签样式 */
+    .custom-label {
+      background: rgba(255, 255, 255, 0.9) !important;
+      border: 1px solid #666 !important;
+      border-radius: 3px !important;
+      color: #d9534f !important; /* 红色字，提示危险/障碍 */
+      font-weight: bold !important;
+      font-size: 12px !important;
+      padding: 2px 6px !important;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.2) !important;
+    }
+    .label-in-fov { color: #ff0000 !important; border-color: #ff0000 !important; }
+    .label-out-fov { color: #555 !important; }
+  </style>
+</head>
+<body>
+
+  <div id="timeDisplay">等待雷达信号...</div>
+  <button id="toggleBtn">查看数据流</button>
+  <div id="dataPanel">尚未接收到障碍物数据...</div>
+  <div id="map"></div>
+
+  <script>
+
+    // ========== WGS-84 → GCJ-02 坐标转换（适配高德瓦片） ==========
+    const WGS84_PI = Math.PI;
+    const WGS84_A = 6378245.0;
+    const WGS84_EE = 0.00669342162296594323;
+
+    function _transformLat(x, y) {
+        let ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+        ret += (20.0 * Math.sin(6.0 * x * WGS84_PI) + 20.0 * Math.sin(2.0 * x * WGS84_PI)) * 2.0 / 3.0;
+        ret += (20.0 * Math.sin(y * WGS84_PI) + 40.0 * Math.sin(y / 3.0 * WGS84_PI)) * 2.0 / 3.0;
+        ret += (160.0 * Math.sin(y / 12.0 * WGS84_PI) + 320 * Math.sin(y * WGS84_PI / 30.0)) * 2.0 / 3.0;
+        return ret;
+    }
+
+    function _transformLon(x, y) {
+        let ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+        ret += (20.0 * Math.sin(6.0 * x * WGS84_PI) + 20.0 * Math.sin(2.0 * x * WGS84_PI)) * 2.0 / 3.0;
+        ret += (20.0 * Math.sin(x * WGS84_PI) + 40.0 * Math.sin(x / 3.0 * WGS84_PI)) * 2.0 / 3.0;
+        ret += (150.0 * Math.sin(x / 12.0 * WGS84_PI) + 300.0 * Math.sin(x / 30.0 * WGS84_PI)) * 2.0 / 3.0;
+        return ret;
+    }
+
+    /**
+     * WGS-84 → GCJ-02
+     * @param {number} lon 经度
+     * @param {number} lat 纬度
+     * @returns {[number, number]} [gcjLon, gcjLat]
+     */
+    function wgs84_to_gcj02(lon, lat) {
+        if (lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271) {
+            return [lon, lat];
+        }
+        let dLat = _transformLat(lon - 105.0, lat - 35.0);
+        let dLon = _transformLon(lon - 105.0, lat - 35.0);
+        let radLat = lat / 180.0 * WGS84_PI;
+        let magic = Math.sin(radLat);
+        magic = 1 - WGS84_EE * magic * magic;
+        let sqrtMagic = Math.sqrt(magic);
+        dLat = (dLat * 180.0) / ((WGS84_A * (1 - WGS84_EE)) / (magic * sqrtMagic) * WGS84_PI);
+        dLon = (dLon * 180.0) / (WGS84_A / sqrtMagic * Math.cos(radLat) * WGS84_PI);
+        return [lon + dLon, lat + dLat];
+    }
+
+    /** 便捷：Leaflet [lat, lon] → GCJ-02 [lat, lon] */
+    function wgsLatLng_to_gcjLatLng(ll) {
+        const [gcjLon, gcjLat] = wgs84_to_gcj02(ll[1], ll[0]);
+        return [gcjLat, gcjLon];
+    }
+
+    /** 便捷：contour 数组 [[lat, lon], ...] → GCJ-02 */
+    function contour_wgs_to_gcj(contour) {
+        return contour.map(pt => wgsLatLng_to_gcjLatLng(pt));
+    }
+
+    // 1. 初始化地图
+    // 设置中心点 (根据你的具体坐标调整)
+    const centerLatLng_raw = [25.984671, 119.456878];
+    const centerLatLng = wgsLatLng_to_gcjLatLng(centerLatLng_raw);
+    const map = L.map('map').setView([centerLatLng[0] - 0.005, centerLatLng[1]], 15);
+    
+    // 加载瓦片图层 (OpenStreetMap)
+    L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+      subdomains: '1234',
+      maxZoom: 18,
+      attribution: '© 高德地图'
+    }).addTo(map);
+
+    // 标注基准中心点 (如：岸基雷达站位置)
+    L.marker(centerLatLng).addTo(map).bindPopup('雷达站中心');
+
+    // 2. 绘制静态视野范围 (FOV)
+    function createFOV(center, distance, angle, heading) {
+      const points = [center];
+      const startAngle = heading - angle/2;
+      const endAngle = heading + angle/2;
+      for (let a = startAngle; a <= endAngle; a += 2) {
+        const rad = a * Math.PI / 180;
+        points.push([
+          center[0] + distance * Math.cos(rad),
+          center[1] + distance * Math.sin(rad)
+        ]);
+      }
+      points.push(center);
+      return points;
+    }
+    L.polygon(createFOV(centerLatLng, 0.015, 85, 168), {
+      color: '#ff7800', weight: 1, fillOpacity: 0.05, dashArray: '5, 10', interactive: false
+    }).addTo(map);
+
+    // 3. Socket.IO 实时通信
+    const socket = io();
+    
+    // 使用 LayerGroup 统一管理动态障碍物，提高性能
+    let obstacleLayer = L.layerGroup().addTo(map);
+
+    socket.on('connect', () => {
+      console.log('已连接至融合服务器');
+    });
+
+    socket.on('fusion_update', (data) => {
+      // 获取首个障碍物的时间戳用于显示
+      if (data.obstacles && data.obstacles.length > 0) {
+        const ts = data.obstacles[0].timestamp;
+        const timeStr = ts ? new Date(ts).toLocaleTimeString() : '实时中';
+        document.getElementById('timeDisplay').textContent = `系统状态: 运行中 | 时间: ${timeStr}`;
+        document.getElementById('dataPanel').textContent = JSON.stringify(data, null, 2);
+      }
+
+      // 清除当前地图上的旧障碍物
+      obstacleLayer.clearLayers();
+
+      // 渲染新的障碍物多边形
+      if (data.obstacles) {
+        data.obstacles.forEach(obs => {
+          if (obs.contour && obs.contour.length > 2) {
+            
+            // 根据是否在视野内选择颜色：视野内红色，视野外灰色
+            const color = obs.in_fov ? '#e74c3c' : '#7f8c8d';
+            
+            const polygon = L.polygon(contour_wgs_to_gcj(obs.contour), {
+              color: color,
+              fillColor: color,
+              fillOpacity: 0.4,
+              weight: 2,
+              dashArray: obs.in_fov ? '' : '4, 4'
+            });
+
+            // 设置动态标签 (显示 MMSI 或 ID)
+            const label = obs.matched_mmsi ? `MMSI: ${obs.matched_mmsi}` : `ID: ${obs.id}`;
+            polygon.bindTooltip(label, {
+              permanent: true,
+              direction: 'center',
+              className: 'custom-label ' + (obs.in_fov ? 'label-in-fov' : 'label-out-fov')
+            });
+
+            // 交互 Popup
+            polygon.bindPopup(`
+              <div style="font-size:12px">
+                <b>障碍物信息</b><hr>
+                <b>ID:</b> ${obs.id}<br>
+                <b>MMSI:</b> ${obs.matched_mmsi || '未关联'}<br>
+                <b>中心位置 (WGS84):</b> ${obs.lat.toFixed(5)}, ${obs.lon.toFixed(5)}<br>
+                <b>状态:</b> ${obs.in_fov ? '视野内' : '视野外'}
+              </div>
+            `);
+
+            polygon.addTo(obstacleLayer);
+          }
+        });
+      }
+    });
+
+    socket.on('disconnect', () => {
+      document.getElementById('timeDisplay').textContent = '系统状态: 已断开';
+      document.getElementById('timeDisplay').style.color = '#ff0000';
+    });
+
+    // 4. UI 交互：显示/隐藏数据面板
+    const toggleBtn = document.getElementById('toggleBtn');
+    const dataPanel = document.getElementById('dataPanel');
+    toggleBtn.addEventListener('click', () => {
+      const show = dataPanel.style.display === 'none' || dataPanel.style.display === '';
+      dataPanel.style.display = show ? 'block' : 'none';
+      toggleBtn.textContent = show ? '隐藏数据流' : '查看数据流';
+    });
+  </script>
+</body>
+</html>

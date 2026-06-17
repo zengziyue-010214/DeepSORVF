@@ -1,0 +1,52 @@
+# === IDE & Editor ===
+.idea/
+.vscode/
+*.iml
+
+# === Python ===
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# === Model Weights ===
+*.pt
+*.pth
+*.t7
+*.onnx
+*.engine
+
+# === YOLO Training Data (17GB+) ===
+detection_yolox/datas/
+detection_yolox/data2/
+
+# === Test Data Directories (video + AIS + radar data) ===
+15.24.25-15.29.25/
+15.31.40-15.37.57/
+16.53.40-17.02.40/
+17.04.30-17.10.30/
+
+# === Output & Results ===
+result/
+runs/
+
+# === Saved runtime data ===
+saved_data/
+
+# === Media (keep only if explicitly needed as assets) ===
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# === Large archives ===
+*.zip
+*.tar.gz
+*.rar
+*.7z
+
+# === OS ===
+.DS_Store
+Thumbs.db
